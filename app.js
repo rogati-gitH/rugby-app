@@ -1,4 +1,52 @@
+
 const PERIOD_SECONDS = 35 * 60;
+const HALF_SECONDS = 10 * 60;
+const ALERT_SECONDS = 15;
+let audioContext = null;
+let pauseStartedAt = null;
+let lastAlert = -1;
+let lastPauseAlert = 0;
+let activeTones = [];
+function unlockAudio() {
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    if (!audioContext) audioContext = new Audio();
+    if (audioContext.state !== "running") audioContext.resume().catch(() => {});
+  } catch (_) {}
+}
+function silenceAlerts() {
+  for (const tone of activeTones) { try { tone.stop(); } catch (_) {} }
+  activeTones = [];
+  try { navigator.vibrate?.(0); } catch (_) {}
+}
+function beep(count = 1, vibrate = false) {
+  if (audioContext?.state === "running") {
+    for (let i = 0; i < count; i++) {
+      const osc = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      const t = audioContext.currentTime + i * 0.30;
+      osc.type = "sine"; osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.exponentialRampToValueAtTime(0.22, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+      osc.connect(gain); gain.connect(audioContext.destination);
+      activeTones.push(osc);
+      osc.onended = () => { activeTones = activeTones.filter(x => x !== osc); osc.disconnect(); gain.disconnect(); };
+      osc.start(t); osc.stop(t + 0.20);
+    }
+  }
+  if (vibrate) { try { navigator.vibrate?.(count === 2 ? [200, 100, 200] : 200); } catch (_) {} }
+}
+function phaseLimit() { return state.phase === "halftime" ? HALF_SECONDS : PERIOD_SECONDS; }
+function updateStatus() {
+  if (state.matchFinished) setStatus("Partido finalizado. TXT generado.");
+  else if (state.pauseReason) setStatus("Pausa referee activa");
+  else if (!state.isRunning) setStatus("Listo para iniciar");
+  else if (state.phase === "halftime") setStatus(state.elapsedSeconds >= HALF_SECONDS ? "Entretiempo cumplido. Iniciar segundo período." : "Entretiempo en curso");
+  else setStatus(state.elapsedSeconds >= PERIOD_SECONDS ? "Tiempo cumplido. El juego continúa." : `Período ${state.period} en juego`);
+}
+
 const STORAGE_KEY = "rugby-match-pwa-state-v2";
 
 const EVENT_TYPES = {
@@ -21,6 +69,8 @@ let editingEventId = null;
 
 const state = {
   period: 1,
+  phase: "play",
+  hasStarted: false,
   elapsedSeconds: 0,
   timerId: null,
   isRunning: false,
@@ -141,8 +191,16 @@ function setStatus(message) {
 function persistState() {
   const snapshot = {
     period: state.period,
+    phase: state.phase,
+    hasStarted: state.hasStarted,
     elapsedSeconds: state.elapsedSeconds,
     pauseReason: state.pauseReason,
+    isRunning: state.isRunning,
+    runStartedAtMs: state.runStartedAtMs,
+    runBaseElapsedSeconds: state.runBaseElapsedSeconds,
+    pauseStartedAt,
+    lastAlert,
+    lastPauseAlert,
     matchFinished: state.matchFinished,
     events: state.events,
     curupaCode: state.curupaCode,
@@ -150,7 +208,7 @@ function persistState() {
     crests: state.crests,
   };
 
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot)); } catch (error) { console.warn("No se pudo guardar el partido", error); }
 }
 
 function restoreState() {
@@ -161,6 +219,8 @@ function restoreState() {
     }
 
     state.period = saved.period === 2 ? 2 : 1;
+    state.phase = saved.phase === "halftime" ? "halftime" : "play";
+    state.hasStarted = Boolean(saved.hasStarted ?? (saved.elapsedSeconds > 0 || saved.period === 2 || saved.pauseReason));
     state.elapsedSeconds = Number.isFinite(saved.elapsedSeconds) ? saved.elapsedSeconds : 0;
     state.pauseReason = saved.pauseReason || null;
     state.matchFinished = Boolean(saved.matchFinished);
@@ -170,10 +230,15 @@ function restoreState() {
     state.crests = {
       rival: saved.crests?.rival || "",
     };
-    state.runStartedAtMs = null;
-    state.runBaseElapsedSeconds = state.elapsedSeconds;
+    state.isRunning = Boolean(saved.isRunning && !state.matchFinished && !state.pauseReason && Number.isFinite(saved.runStartedAtMs));
+    state.runStartedAtMs = state.isRunning ? saved.runStartedAtMs : null;
+    state.runBaseElapsedSeconds = state.isRunning && Number.isFinite(saved.runBaseElapsedSeconds) ? saved.runBaseElapsedSeconds : state.elapsedSeconds;
+    if (state.isRunning) state.elapsedSeconds = elapsedNow();
+    pauseStartedAt = state.pauseReason ? (Number.isFinite(saved.pauseStartedAt) ? saved.pauseStartedAt : Date.now()) : null;
+    lastPauseAlert = state.pauseReason ? Math.max(saved.lastPauseAlert || 0, Math.floor((Date.now() - pauseStartedAt) / 15000)) : 0;
+    lastAlert = Math.max(-1, Math.floor((state.elapsedSeconds - phaseLimit()) / ALERT_SECONDS));
   } catch {
-    localStorage.removeItem(STORAGE_KEY);
+    try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
   }
 }
 
@@ -259,124 +324,96 @@ function renderSummary() {
 }
 
 function renderControls() {
-  const pausedByReferee = state.pauseReason === "referee";
-  dom.refereePauseBtn.classList.toggle("is-active", pausedByReferee);
-  dom.startPeriodBtn.disabled = state.matchFinished || state.elapsedSeconds >= PERIOD_SECONDS;
-  dom.refereePauseBtn.disabled = state.matchFinished;
-  dom.cardsBtn.disabled = state.matchFinished;
-  dom.eventBtn.disabled = state.matchFinished;
+  const paused = state.pauseReason === "referee";
+  const halftime = state.phase === "halftime";
+  dom.refereePauseBtn.classList.toggle("is-active", paused);
+  dom.startPeriodBtn.disabled = state.matchFinished || (state.isRunning && !halftime);
+  dom.refereePauseBtn.disabled = state.matchFinished || halftime || !state.hasStarted;
+  dom.cardsBtn.disabled = state.matchFinished || halftime;
+  dom.eventBtn.disabled = state.matchFinished || halftime;
+  dom.endPeriodBtn.disabled = state.matchFinished || halftime || !state.hasStarted;
   dom.endPeriodBtn.textContent = state.period === 1 ? "Fin de período" : "Fin de partido";
   dom.newMatchBottomBtn.disabled = !state.matchFinished;
 }
-
+function renderClock() {
+  dom.periodLabel.textContent = state.phase === "halftime" ? "ENTRETIEMPO" : `Período ${state.period}`;
+  dom.clockDisplay.textContent = formatTime(state.elapsedSeconds);
+  dom.clockDisplay.setAttribute("datetime", `PT${state.elapsedSeconds}S`);
+  updateStatus();
+}
 function render() {
   dom.curupaCode.value = state.curupaCode;
   dom.rivalName.value = state.rivalName === "RIVAL" ? "" : state.rivalName;
-  dom.periodLabel.textContent = state.period;
-  dom.clockDisplay.textContent = formatTime(state.elapsedSeconds);
-  dom.clockDisplay.setAttribute("datetime", `PT${state.elapsedSeconds}S`);
-
+  renderClock();
   renderCrest(dom.rivalCrestInput, dom.rivalCrestPreview, state.crests.rival);
-  renderScore();
-  renderHistory();
-  renderSummary();
-  renderControls();
+  renderScore(); renderHistory(); renderSummary(); renderControls();
 }
-
+function elapsedNow() {
+  if (!state.isRunning) return state.elapsedSeconds;
+  return state.runBaseElapsedSeconds + Math.max(0, Math.floor((Date.now() - state.runStartedAtMs) / 1000));
+}
 function stopTimer() {
-  if (state.timerId) {
-    clearInterval(state.timerId);
-    state.timerId = null;
-  }
-  if (state.isRunning && state.runStartedAtMs) {
-    const deltaSeconds = Math.floor((Date.now() - state.runStartedAtMs) / 1000);
-    state.elapsedSeconds = Math.min(PERIOD_SECONDS, state.runBaseElapsedSeconds + Math.max(0, deltaSeconds));
-  }
+  state.elapsedSeconds = elapsedNow();
   state.runStartedAtMs = null;
   state.runBaseElapsedSeconds = state.elapsedSeconds;
   state.isRunning = false;
 }
-
+function ensureTick() { if (!state.timerId) state.timerId = setInterval(tick, 250); }
 function tick() {
-  if (!state.isRunning || state.pauseReason || state.matchFinished) {
+  if (state.matchFinished) return;
+  if (state.pauseReason) {
+    const slot = Math.floor((Date.now() - pauseStartedAt) / 15000);
+    if (slot > lastPauseAlert) { lastPauseAlert = slot; beep(1, true); persistState(); }
     return;
   }
-
-  const deltaSeconds = Math.floor((Date.now() - state.runStartedAtMs) / 1000);
-  state.elapsedSeconds = Math.min(PERIOD_SECONDS, state.runBaseElapsedSeconds + Math.max(0, deltaSeconds));
-  if (state.elapsedSeconds >= PERIOD_SECONDS) {
-    state.elapsedSeconds = PERIOD_SECONDS;
-    stopTimer();
-    setStatus("Tiempo cumplido. Registrar fin de período.");
+  if (!state.isRunning) return;
+  const old = state.elapsedSeconds;
+  state.elapsedSeconds = elapsedNow();
+  const slot = Math.floor((state.elapsedSeconds - phaseLimit()) / ALERT_SECONDS);
+  if (slot >= 0 && slot > lastAlert) {
+    lastAlert = slot;
+    beep(state.phase === "halftime" ? 2 : 1, true);
   }
-
-  persistState();
-  render();
+  if (state.elapsedSeconds !== old) { persistState(); renderClock(); }
 }
-
-function startTimer() {
-  if (state.matchFinished) {
-    return;
-  }
-
-  if (state.elapsedSeconds >= PERIOD_SECONDS) {
-    setStatus("Tiempo cumplido. Registrar fin de período.");
-    renderControls();
-    return;
-  }
-
-  state.pauseReason = null;
+function beginClock() {
+  state.pauseReason = null; pauseStartedAt = null; lastPauseAlert = 0;
+  state.hasStarted = true;
   state.runBaseElapsedSeconds = state.elapsedSeconds;
   state.runStartedAtMs = Date.now();
-
-  if (!state.timerId) {
-    state.timerId = setInterval(tick, 250);
-  }
-
   state.isRunning = true;
-  setStatus(`Período ${state.period} en juego`);
-  persistState();
-  render();
+  lastAlert = Math.floor((state.elapsedSeconds - phaseLimit()) / ALERT_SECONDS);
+  ensureTick(); persistState(); render();
 }
-
+function startTimer() {
+  if (state.matchFinished) return;
+  unlockAudio();
+  if (state.phase === "halftime") {
+    silenceAlerts(); stopTimer();
+    state.phase = "play"; state.period = 2; state.elapsedSeconds = 0;
+    beginClock(); return;
+  }
+  if (state.isRunning) return;
+  silenceAlerts(); beginClock();
+}
 function togglePause(reason) {
-  if (state.matchFinished) {
-    return;
-  }
-
-  if (state.pauseReason === reason) {
-    state.pauseReason = null;
-    startTimer();
-    return;
-  }
-
-  stopTimer();
-  state.pauseReason = reason;
-  setStatus("Pausa referee activa");
-  persistState();
-  render();
+  if (state.matchFinished || state.phase === "halftime" || !state.hasStarted) return;
+  unlockAudio(); silenceAlerts();
+  if (state.pauseReason === reason) { beginClock(); return; }
+  stopTimer(); state.pauseReason = reason;
+  pauseStartedAt = Date.now(); lastPauseAlert = 0;
+  ensureTick(); persistState(); render();
 }
-
 function finishPeriod() {
-  stopTimer();
-  state.pauseReason = null;
-
+  if (state.matchFinished || state.phase === "halftime" || !state.hasStarted) return;
+  unlockAudio(); silenceAlerts(); stopTimer(); state.pauseReason = null;
   if (state.period === 1) {
-    state.period = 2;
-    state.elapsedSeconds = 0;
-    state.runBaseElapsedSeconds = 0;
-    state.runStartedAtMs = null;
-    setStatus("Período 2 listo para iniciar");
-    persistState();
-    render();
-    return;
+    state.phase = "halftime"; state.elapsedSeconds = 0;
+    beginClock(); return;
   }
-
   state.matchFinished = true;
-  setStatus("Partido finalizado. TXT generado.");
-  persistState();
-  render();
-  generateTextFile();
+  clearInterval(state.timerId); state.timerId = null;
+  persistState(); render(); generateTextFile();
 }
 
 function openModal(modal) {
@@ -395,7 +432,7 @@ function prepareNewEvent() {
   dom.eventForm.reset();
   dom.eventForm.elements.team.value = "CURUPA";
   dom.eventPeriod.value = String(state.period);
-  dom.eventTime.value = formatTime(state.elapsedSeconds);
+  dom.eventTime.value = formatTime(elapsedNow());
   openModal(dom.eventModal);
 }
 
@@ -406,6 +443,15 @@ function openEditEvent(eventId) {
   }
 
   editingEventId = eventId;
+  if (event.eventKey === "card") {
+    document.getElementById("cardsModalTitle").textContent = "Editar tarjeta";
+    dom.cardsForm.elements.team.value = event.team;
+    dom.cardPeriod.value = String(event.period);
+    dom.cardTime.value = event.time;
+    dom.cardType.value = event.cardType || Object.keys(CARD_TYPES).find(key => `Tarjeta ${CARD_TYPES[key]}` === event.eventLabel) || "";
+    dom.cardPlayerName.value = event.player || "";
+    closeModal(dom.historyModal); openModal(dom.cardsModal); return;
+  }
   document.getElementById("eventModalTitle").textContent = "Editar incidencia";
   dom.eventForm.elements.team.value = event.team;
   dom.eventPeriod.value = String(event.period);
@@ -417,7 +463,7 @@ function openEditEvent(eventId) {
 }
 
 function normalizeEventTime(value) {
-  const match = String(value || "").trim().match(/^(\d{1,2}):(\d{1,2})$/);
+  const match = String(value || "").trim().match(/^(\d{1,}):(\d{1,2})$/);
   if (!match) {
     return null;
   }
@@ -441,7 +487,7 @@ function saveEvent(formData) {
 
   if (!eventType || !time) {
     alert("Revisá el tiempo. Usá formato MM:SS, por ejemplo 03:25.");
-    return;
+    return false;
   }
 
   const eventPayload = {
@@ -467,13 +513,16 @@ function saveEvent(formData) {
 
   persistState();
   render();
+  return true;
 }
 
 function prepareCardsEvent() {
+  editingEventId = null;
+  document.getElementById("cardsModalTitle").textContent = "Tarjetas";
   dom.cardsForm.reset();
   dom.cardsForm.elements.team.value = "CURUPA";
   dom.cardPeriod.value = String(state.period);
-  dom.cardTime.value = formatTime(state.elapsedSeconds);
+  dom.cardTime.value = formatTime(elapsedNow());
   openModal(dom.cardsModal);
 }
 
@@ -487,22 +536,26 @@ function saveCardEvent(formData) {
 
   if (!cardLabel || !time) {
     alert("Revisá el tiempo. Usá formato MM:SS, por ejemplo 03:25.");
-    return;
+    return false;
   }
 
-  state.events.push({
-    id: createEventId(),
+  const payload = {
+    id: editingEventId || createEventId(),
     period,
     time,
     team,
     eventKey: "card",
+    cardType,
     eventLabel: `Tarjeta ${cardLabel}`,
     value: 0,
     player,
-  });
-
-  persistState();
-  render();
+  };
+  if (editingEventId) {
+    const index = state.events.findIndex(event => event.id === editingEventId);
+    if (index >= 0) state.events[index] = payload;
+  } else state.events.push(payload);
+  editingEventId = null;
+  persistState(); render(); return true;
 }
 
 function deleteEvent(eventId) {
@@ -535,9 +588,7 @@ function getTextReport() {
   const rivalName = getRivalName();
   const score = getScore();
   const summary = getSummary();
-  const colWidth = 11;
-  const formatCol = (value) => String(value ?? "").slice(0, colWidth).padEnd(colWidth, " ");
-  const joinCols = (cols) => cols.map((col) => formatCol(col)).join("");
+  const joinCols = (cols) => cols.map(col => String(col ?? "").replace(/[\t\r\n]/g, " ")).join("\t");
 
   const lines = [
     "Registro de partido",
@@ -623,6 +674,9 @@ function resetMatch() {
   }
 
   stopTimer();
+  silenceAlerts();
+  clearInterval(state.timerId); state.timerId = null;
+  state.phase = "play"; state.hasStarted = false;
   state.period = 1;
   state.elapsedSeconds = 0;
   state.runBaseElapsedSeconds = 0;
@@ -630,6 +684,9 @@ function resetMatch() {
   state.pauseReason = null;
   state.matchFinished = false;
   state.events = [];
+  lastAlert = -1; lastPauseAlert = 0; pauseStartedAt = null; editingEventId = null;
+  dom.textNotice.hidden = true;
+  if (activeTextUrl) { URL.revokeObjectURL(activeTextUrl); activeTextUrl = ""; }
   setStatus("Listo para iniciar");
   persistState();
   render();
@@ -678,7 +735,7 @@ function bindEvents() {
 
   dom.eventForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    saveEvent(new FormData(dom.eventForm));
+    if (!saveEvent(new FormData(dom.eventForm))) return;
     dom.eventForm.reset();
     dom.eventForm.elements.team.value = "CURUPA";
     editingEventId = null;
@@ -688,10 +745,14 @@ function bindEvents() {
 
   dom.cardsForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    saveCardEvent(new FormData(dom.cardsForm));
+    if (!saveCardEvent(new FormData(dom.cardsForm))) return;
     closeModal(dom.cardsModal);
   });
 
+  document.addEventListener("pointerdown", unlockAudio);
+  document.addEventListener("keydown", unlockAudio);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+  window.addEventListener("pagehide", persistState);
   document.addEventListener("click", (event) => {
     const closeTarget = event.target.closest("[data-close-modal]");
     if (closeTarget) {
@@ -725,6 +786,8 @@ function registerServiceWorker() {
 }
 
 restoreState();
+if ((state.pauseReason || state.isRunning) && !state.matchFinished) ensureTick();
 bindEvents();
 render();
 registerServiceWorker();
+
