@@ -1,3 +1,4 @@
+
 :root {
   color-scheme: light;
   --field: #0b4f3a;
@@ -771,3 +772,10 @@ td {
     grid-template-columns: 1fr;
   }
 }
+
+.curupa-crest{align-content:center}.curupa-crest img{height:100%;max-height:48px;object-fit:contain} #rivalName{max-width:100%}
+
+.curupa-crest{border:1px solid rgba(255,255,255,.28);border-radius:8px;background:rgba(255,255,255,.08);padding:3px}.curupa-crest span{font-size:.65rem}.rival-crest span{font-size:.65rem}
+@media(max-width:520px){.team-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.team-field-curupa{justify-items:start}.team-field-curupa label{text-align:left}#rivalName{width:100%}}
+
+@media (max-height: 650px) { .modal-panel { overflow-y: auto; } }
