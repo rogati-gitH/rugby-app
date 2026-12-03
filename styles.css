@@ -49,7 +49,7 @@ button {
   width: min(100%, 900px);
   min-height: 100svh;
   margin: 0 auto;
-  padding: calc(14px + env(safe-area-inset-top)) 14px calc(92px + env(safe-area-inset-bottom));
+  padding: calc(14px + env(safe-area-inset-top)) 14px calc(116px + env(safe-area-inset-bottom));
   display: grid;
   grid-template-rows: auto 1fr auto;
   gap: 18px;
@@ -338,7 +338,9 @@ button {
   transform: translateX(-50%);
   bottom: max(14px, env(safe-area-inset-bottom));
   display: flex;
-  gap: 10px;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   justify-content: center;
   width: min(100%, 900px);
   padding: 0 14px;
@@ -378,7 +380,7 @@ button {
 .text-notice {
   position: fixed;
   right: max(14px, env(safe-area-inset-right));
-  bottom: max(82px, calc(82px + env(safe-area-inset-bottom)));
+  bottom: max(106px, calc(106px + env(safe-area-inset-bottom)));
   width: min(360px, calc(100vw - 28px));
   border-radius: 8px;
   background: var(--panel);
@@ -779,3 +781,13 @@ td {
 @media(max-width:520px){.team-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.team-field-curupa{justify-items:start}.team-field-curupa label{text-align:left}#rivalName{width:100%}}
 
 @media (max-height: 650px) { .modal-panel { overflow-y: auto; } }
+
+.app-public-link {
+  max-width: 100%;
+  color: var(--chalk);
+  font-size: 0.8rem;
+  line-height: 1.25;
+  text-align: center;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+}

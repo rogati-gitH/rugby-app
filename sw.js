@@ -1,4 +1,4 @@
-const CACHE_NAME = "rugby-clock-pwa-v8";
+const CACHE_NAME = "rugby-clock-pwa-v9";
 const APP_ASSETS = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.webmanifest", "./assets/icon.svg", "./assets/icon-192.png", "./assets/icon-512.png", "./assets/club-curupayti-logo.webp"];
 self.addEventListener("install", event => { event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(APP_ASSETS)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", event => { event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith("rugby-clock-pwa-") && key !== CACHE_NAME).map(key => caches.delete(key)))).then(() => self.clients.claim())); });
